@@ -2199,7 +2199,7 @@ Arm the check once per home with `bin/fm-tool-update-check.sh arm`.
 `config/usage-warner` is an optional local, gitignored set of Claude usage-window thresholds.
 It is opt-in and load-bearing: an unconfigured home sees no behaviour change, and [`bin/fm-usage-warner.sh`](../bin/fm-usage-warner.sh) refuses to arm without at least one valid threshold.
 This is a threshold warner, not a usage viewer - it runs the existing `quota-axi` read (`--no-credential-refresh`, never a credential-refreshing flag) and speaks only once when a configured window crosses a configured percentage, batching several crossings from the same read into one notification and re-arming once a window reads back below its threshold.
-Warnings post through macOS Notification Center, the same OS-level path the away-mode wedge alarm resolves to on this platform, without sourcing or coupling to that daemon's away-mode-specific config or rate limiting.
+Warnings post to the channels in `config/usage-warner-notify` (below); with no such file they post through macOS Notification Center, the same OS-level path the away-mode wedge alarm resolves to on this platform, without sourcing or coupling to that daemon's away-mode-specific config or rate limiting.
 
 This section is the single owner of the canonical schema.
 `bin/fm-usage-warner.sh` owns read, notification, and de-dupe mechanics.
@@ -2215,8 +2215,20 @@ See [`usage-warner.md`](usage-warner.md) for the full behaviour reference and [`
 
 Arm the check once per home with `bin/fm-usage-warner.sh arm`.
 That writes `state/usage-warner.check.sh` and binds its bytes with `bin/fm-check-register.sh`, so the existing watcher polls it on its normal cadence and turns a crossing into a `check:` wake; no separate schedule is involved.
-`arm` refuses on any platform other than macOS.
+`arm` refuses when no configured notification channel can speak on this platform.
 `bin/fm-usage-warner.sh disarm` removes the shim, its trust binding, and the de-dupe record (`state/.usage-warner`).
+
+### Notification channels (config/usage-warner-notify)
+
+`config/usage-warner-notify` is an optional local, gitignored list of notification directives, one per non-empty, non-comment line, using the same grammar as [`config/wedge-alarm`](#away-mode-wedge-alarm-channels-configwedge-alarm).
+Every listed non-`off` channel fires, best-effort, once per batched crossing.
+
+Directives are `off` (a position-independent kill switch that disables every notification while the check line still reaches the watcher), `auto`/`default` (macOS Notification Center, or nothing on a platform without it), `osascript` (macOS Notification Center banner), and `command:<cmd>` (run `<cmd>` via `sh -c`, summary on `$1` and stdin).
+An absent file means `auto`, which is the warner's original macOS behaviour.
+An unrecognized directive or an empty `command:` is ignored.
+Each notifier is bounded by what is left of the check's `FM_CHECK_TIMEOUT` budget, at most 10 seconds; a failing or timed-out channel is reported on stderr and the next one still runs.
+`arm` accepts any platform once a `command:` directive is configured, and refuses when every directive is `off` or none can speak there.
+See [`docs/examples/usage-warner-notify`](examples/usage-warner-notify) for a copyable config.
 
 ## Mail plane (.env)
 

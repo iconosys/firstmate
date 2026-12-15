@@ -1,6 +1,6 @@
 # Local Claude usage threshold warner
 
-`bin/fm-usage-warner.sh` is an opt-in, macOS-only threshold warner for Claude usage windows.
+`bin/fm-usage-warner.sh` is an opt-in threshold warner for Claude usage windows.
 It is a warner, not a viewer: it never renders a live usage report, and it speaks only once when a configured window reaches a configured percentage of itself consumed.
 
 The read itself is not new.
@@ -35,18 +35,21 @@ The read bound is 10 seconds, or `FM_CHECK_TIMEOUT` minus 3 seconds when that is
 
 ## Notification path
 
-Warnings reach macOS through Notification Center (`osascript display notification`), the same OS-level path firstmate's own away-mode wedge alarm resolves to on this platform ([`bin/fm-supervise-daemon.sh`](../bin/fm-supervise-daemon.sh)'s `wedge_alarm_via_osascript`), so the home keeps one alert mechanism rather than two.
+Notification channels live in `config/usage-warner-notify`, local and gitignored; its directives are owned by [`configuration.md`](configuration.md#notification-channels-configusage-warner-notify) and follow the same grammar as the away-mode wedge alarm's `config/wedge-alarm`.
+An absent file means `auto`, which posts through macOS Notification Center (`osascript display notification`), the same OS-level path firstmate's own away-mode wedge alarm resolves to on this platform ([`bin/fm-supervise-daemon.sh`](../bin/fm-supervise-daemon.sh)'s `wedge_alarm_via_osascript`), so the home keeps one alert mechanism rather than two.
+A `command:<cmd>` directive runs `<cmd>` through `sh -c` with the summary on `$1` and on stdin, which lets a Linux or headless home hand each crossing to its own alert sink, and `off` disables every channel while the check line still reaches the watcher.
+Each notifier is bounded by what is left of the check's own budget, at most 10 seconds, so a hung command never outlives the watcher's bound; a failing or timed-out channel is reported on stderr and the next one still runs.
 This script does not source or call into that daemon: production only execs the daemon, and the daemon's own library-mode guard defaults its notifier seam to "discard" whenever it is sourced instead, specifically so a second sourcing consumer can never fire a real notification through it.
 The away-mode config schema and max-defer rate limiting are also specific to buffered escalations, not to this feature's own edge-triggered de-dupe.
-So this script posts the identical OS call under its own title instead, which is the reusable part of "the same alerting path" without reaching into daemon-internal, away-mode-specific state.
-Notification Center is macOS-only, so `arm` refuses on any other platform.
+So this script reads its own config file with the same directive grammar and posts the identical OS call under its own title, which is the reusable part of "the same alerting path" without reaching into daemon-internal, away-mode-specific state.
+`arm` refuses when no configured channel can speak on this platform: Notification Center exists only on macOS, so elsewhere a `command:` directive is required.
 
 ## Relationship to the quota process-event source
 
 [`bin/fm-procevent-quota.sh`](../bin/fm-procevent-quota.sh) reads the same `quota-axi` snapshot, so the two are worth telling apart.
 That source arms a blocking poll that fires at most once, wakes firstmate with a durable `check:` event, compares a tracked provider's aggregate `effectivePercentRemaining`, and must be re-armed by hand for any further monitoring.
 This warner is the standing half of that problem: it compares each named window separately and re-arms itself every time a window reads back below its threshold.
-A crossing raises a macOS notification and, once armed, also reaches firstmate as one `check:` wake per crossing, because the armed shim's report line is what the watcher turns into that wake.
+A crossing posts to the configured notification channels and, once armed, also reaches firstmate as one `check:` wake per crossing, because the armed shim's report line is what the watcher turns into that wake.
 Naming the window is the point, because the session and weekly windows exhaust at very different times, so an aggregate figure does not say which one is about to run out.
 Neither replaces the other, and arming both is reasonable: this one warns per window on every crossing while a window is still closing, and the other fires once on a provider-wide aggregate until it is re-armed by hand.
 

@@ -40,12 +40,17 @@
 # needs, because fm_quota_json_valid constrains quotaSemantics rather than
 # windows[]. A read that yields no usable window is reported, never assumed ok.
 #
-# Notifications are posted with `osascript display notification` under this
-# script's own title - the same OS-level call bin/fm-supervise-daemon.sh's
-# wedge_alarm_via_osascript makes, without sourcing or otherwise coupling to
-# that daemon's away-mode-specific config and rate limiting. Notification
-# Center is macOS-only, so `arm` refuses on any other platform rather than
-# registering a check that can never speak.
+# Notifications go to the channels named in config/usage-warner-notify (local,
+# gitignored), which uses config/wedge-alarm's directive grammar: off,
+# auto|default, osascript, and command:<cmd>. An absent file means auto, which
+# posts `osascript display notification` under this script's own title on macOS
+# - the same OS-level call bin/fm-supervise-daemon.sh's wedge_alarm_via_osascript
+# makes, without sourcing or otherwise coupling to that daemon's
+# away-mode-specific config and rate limiting. A command: directive runs via
+# `sh -c` with the summary on $1 and on stdin, so any platform can route a
+# crossing to its own alert sink. Every notifier is bounded by what is left of
+# the watcher's per-check budget. `arm` refuses when no configured channel can
+# speak on this platform rather than registering a check that never could.
 #
 # Edge-triggered with a de-dupe record (state/.usage-warner): a window that
 # crosses a threshold notifies once, stays quiet while it remains at or above
@@ -71,6 +76,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/usage-warner"
+NOTIFY_CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/usage-warner-notify"
+NOTIFY_TIMEOUT_MAX=10
 RECORD="$STATE/.usage-warner"
 RECORD_SCHEMA=fm-usage-warner-v2
 RECORD_SCHEMA_V1=fm-usage-warner-v1
@@ -106,8 +113,11 @@ Usage:
 
 Thresholds are read from config/usage-warner (local, gitignored), whose schema
 is owned by docs/configuration.md ("Local Claude usage warner").
+Notification channels are read from config/usage-warner-notify (local,
+gitignored; off, auto, osascript, or command:<cmd>); absent means auto.
 See docs/usage-warner.md for the behaviour reference and
-docs/examples/usage-warner for a starting point.
+docs/examples/usage-warner and docs/examples/usage-warner-notify for
+starting points.
 EOF
 }
 
@@ -223,19 +233,110 @@ usage_warner_read() {
 }
 
 # --- notification ---------------------------------------------------------
+# Prints the configured notification directives, one per line: each
+# non-empty, non-comment line of config/usage-warner-notify, else "auto".
+notify_channels() {
+  local line found=
+  if [ -f "$NOTIFY_CONFIG" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      [ -n "$line" ] || continue
+      case "$line" in '#'*) continue ;; esac
+      printf '%s\n' "$line"
+      found=1
+    done < "$NOTIFY_CONFIG"
+  fi
+  [ -n "$found" ] || printf 'auto\n'
+}
+
+# Resolves `auto` to the platform's built-in channel: osascript on macOS or
+# wherever an osascript is on PATH, and nothing elsewhere, where only a
+# command: directive can speak.
+notify_platform_default() {
+  if [ "$(uname)" = Darwin ] || command -v osascript >/dev/null 2>&1; then
+    printf 'osascript\n'
+  fi
+}
+
+# Prints the channels that would fire on this platform, one per line, after
+# resolving auto and dropping everything when any directive is `off`. An
+# unrecognized directive or an empty command: is dropped too.
+notify_resolved_channels() {
+  local ch channels
+  channels=$(notify_channels)
+  if printf '%s\n' "$channels" | grep -qxF off; then
+    return 0
+  fi
+  while IFS= read -r ch; do
+    case "$ch" in auto|default) ch=$(notify_platform_default) ;; esac
+    case "$ch" in
+      osascript) printf 'osascript\n' ;;
+      command:*)
+        [ -n "${ch#command:}" ] && printf '%s\n' "$ch" ;;
+    esac
+  done <<< "$channels"
+}
+
+# The seconds a notifier may still run: whatever is left of the watcher's
+# per-check bound (less the same margin the read keeps), capped at
+# NOTIFY_TIMEOUT_MAX. CHECK_STARTED is set when check_locked begins.
+notify_budget() {
+  local left
+  left=$((CHECK_TIMEOUT - 3 - (SECONDS - ${CHECK_STARTED:-$SECONDS})))
+  [ "$left" -le "$NOTIFY_TIMEOUT_MAX" ] || left=$NOTIFY_TIMEOUT_MAX
+  printf '%s\n' "$left"
+}
+
 # Post a macOS Notification Center banner. `display notification` is OS-level,
 # independent of any terminal pane. The summary is passed as an argv item
 # (never interpolated into the AppleScript source) so its text can never break
 # the script, matching bin/fm-supervise-daemon.sh's own osascript notifier.
-usage_warner_notify() {  # <summary>
-  local summary=$1
+notify_via_osascript() {  # <seconds> <summary>
+  local seconds=$1 summary=$2
   command -v osascript >/dev/null 2>&1 || {
     printf 'fm-usage-warner: osascript not found; cannot post a notification\n' >&2
     return 1
   }
-  osascript -e 'on run argv' \
+  fm_run_timed "$seconds" osascript -e 'on run argv' \
     -e 'display notification (item 1 of argv) with title "Firstmate: Claude usage"' \
     -e 'end run' "$summary" >/dev/null 2>&1
+}
+
+# Run a configured command with the summary on $1 and on stdin. Its output is
+# discarded so nothing it prints can reach the watcher as a check line.
+notify_via_command() {  # <seconds> <cmd> <summary>
+  local seconds=$1 cmd=$2 summary=$3
+  fm_run_timed "$seconds" sh -c "$cmd" fm-usage-warner "$summary" \
+    <<< "$summary" >/dev/null 2>&1
+}
+
+# Fire every resolved channel, best-effort: a failing or timed-out channel is
+# reported on stderr and the next one still runs.
+usage_warner_notify() {  # <summary>
+  local summary=$1 ch seconds rc failed=0
+  while IFS= read -r ch; do
+    [ -n "$ch" ] || continue
+    seconds=$(notify_budget)
+    if [ "$seconds" -lt 1 ]; then
+      printf 'fm-usage-warner: no check budget left to notify\n' >&2
+      return 1
+    fi
+    rc=0
+    case "$ch" in
+      osascript) notify_via_osascript "$seconds" "$summary" || rc=$? ;;
+      command:*) notify_via_command "$seconds" "${ch#command:}" "$summary" || rc=$? ;;
+    esac
+    if [ "$rc" -ne 0 ]; then
+      failed=1
+      if fm_timed_out "$rc"; then
+        printf 'fm-usage-warner: %s notifier timed out after %ss\n' "${ch%%:*}" "$seconds" >&2
+      else
+        printf 'fm-usage-warner: %s notifier exited %s\n' "${ch%%:*}" "$rc" >&2
+      fi
+    fi
+  done < <(notify_resolved_channels)
+  return "$failed"
 }
 
 # --- de-dupe record -------------------------------------------------------
@@ -315,6 +416,7 @@ action_check() {
 
 check_locked() {
   local thresholds=$1 windows_out status_line="" read_out read_rc=0
+  CHECK_STARTED=$SECONDS
 
   record_read "$thresholds"
 
@@ -455,8 +557,8 @@ arm_interrupted() {
 }
 
 action_arm() {
-  if [ "$(uname)" != Darwin ]; then
-    printf 'fm-usage-warner: Notification Center is only available on macOS; nothing to arm on %s\n' "$(uname)" >&2
+  if [ -z "$(notify_resolved_channels)" ]; then
+    printf 'fm-usage-warner: no notification channel can speak on %s; Notification Center is only available on macOS, so set a command: directive in %s\n' "$(uname)" "$NOTIFY_CONFIG" >&2
     return 1
   fi
   if [ -z "$(config_thresholds)" ]; then
