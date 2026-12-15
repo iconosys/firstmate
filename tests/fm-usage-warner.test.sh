@@ -18,9 +18,10 @@ WARNER="$ROOT/bin/fm-usage-warner.sh"
 TMP_ROOT=$(fm_test_tmproot fm-usage-warner)
 BASE_PATH=${FM_TEST_BASE_PATH:-/usr/bin:/bin:/usr/sbin:/sbin}
 
-# arm is macOS-only. Its threshold gate runs before any platform-specific file
-# handling, so that refusal case uses a uname stub reporting Darwin and stays
-# meaningful on a Linux CI runner. The cases that write the shim go through the
+# arm needs a channel that can speak: Notification Center on macOS, or a
+# configured command: directive anywhere. Its threshold gate runs before any
+# platform-specific file handling, so that refusal case uses a uname stub
+# reporting Darwin and stays meaningful on a Linux CI runner. The cases that write the shim go through the
 # BSD stat helpers the real macOS host provides, so they run only on Darwin.
 DARWIN_BIN="$TMP_ROOT/darwin-bin"
 mkdir -p "$DARWIN_BIN"
@@ -95,6 +96,135 @@ run_check() {
   [ -e "$fakebin/osascript" ] || fake_osascript_recorder "$fakebin" /dev/null
   PATH="$fakebin:$PATH" FM_HOME="$home" QUOTA_AXI_ARGV_LOG="$fakebin/.argv-log" \
     "$WARNER" check </dev/null
+}
+
+# fake_notify_command <dir> <log>: a notify command script that records its $1
+# and its stdin, so a case can prove the summary arrives on both.
+fake_notify_command() {
+  local dir=$1 log=$2
+  mkdir -p "$dir"
+  cat > "$dir/notify-sink" <<EOF
+#!/usr/bin/env bash
+printf 'arg=%s\n' "\$1" >> "$log"
+printf 'stdin=%s\n' "\$(cat)" >> "$log"
+EOF
+  chmod +x "$dir/notify-sink"
+}
+
+# linux_bin <dir>: a uname stub reporting Linux, so the platform gate is
+# exercised the same way on every host.
+linux_bin() {
+  local dir=$1
+  mkdir -p "$dir"
+  printf '#!/bin/sh\necho Linux\n' > "$dir/uname"
+  chmod +x "$dir/uname"
+}
+
+test_configured_command_receives_the_summary() {
+  local home fakebin notify_log cmd_log out
+  home=$(make_home notify-command)
+  fakebin="$TMP_ROOT/notify-command/fakebin"
+  notify_log="$TMP_ROOT/notify-command/osascript.log"
+  cmd_log="$TMP_ROOT/notify-command/command.log"
+  : > "$notify_log"
+  : > "$cmd_log"
+  fake_osascript_recorder "$fakebin" "$notify_log"
+  fake_notify_command "$fakebin" "$cmd_log"
+  printf 'five_hour:80\n' > "$home/config/usage-warner"
+  # shellcheck disable=SC2016  # $1 is for the notify command's own sh -c.
+  printf '# route crossings elsewhere\ncommand: "%s" "$1"\n' "$fakebin/notify-sink" > "$home/config/usage-warner-notify"
+  fake_quota_axi "$fakebin" '{"id":"five_hour","percentUsed":91}'
+  out=$(run_check "$home" "$fakebin")
+  assert_contains "$out" "five_hour at 91% (>=80%)" "the crossing is still reported as the check line"
+  assert_grep "arg=five_hour at 91% (>=80%)" "$cmd_log" "the configured command receives the summary as \$1"
+  assert_grep "stdin=five_hour at 91% (>=80%)" "$cmd_log" "the configured command receives the summary on stdin"
+  [ ! -s "$notify_log" ] || fail "a command-only config must not also post an osascript banner"
+  pass "fm-usage-warner: a configured command: channel receives the summary on \$1 and stdin"
+}
+
+test_notify_off_posts_nothing() {
+  local home fakebin notify_log cmd_log out
+  home=$(make_home notify-off)
+  fakebin="$TMP_ROOT/notify-off/fakebin"
+  notify_log="$TMP_ROOT/notify-off/osascript.log"
+  cmd_log="$TMP_ROOT/notify-off/command.log"
+  : > "$notify_log"
+  : > "$cmd_log"
+  fake_osascript_recorder "$fakebin" "$notify_log"
+  fake_notify_command "$fakebin" "$cmd_log"
+  printf 'five_hour:80\n' > "$home/config/usage-warner"
+  # shellcheck disable=SC2016  # $1 is for the notify command's own sh -c.
+  printf 'osascript\ncommand: "%s" "$1"\noff\n' "$fakebin/notify-sink" > "$home/config/usage-warner-notify"
+  fake_quota_axi "$fakebin" '{"id":"five_hour","percentUsed":91}'
+  out=$(run_check "$home" "$fakebin")
+  assert_contains "$out" "five_hour at 91% (>=80%)" "off still leaves the check line for the watcher"
+  [ ! -s "$notify_log" ] || fail "off must suppress the osascript banner wherever it appears"
+  [ ! -s "$cmd_log" ] || fail "off must suppress a configured command wherever it appears"
+  pass "fm-usage-warner: an off directive posts no notification on any channel"
+}
+
+test_hung_notify_command_is_bounded() {
+  local home fakebin out start elapsed err
+  home=$(make_home notify-hung)
+  fakebin="$TMP_ROOT/notify-hung/fakebin"
+  printf 'five_hour:80\n' > "$home/config/usage-warner"
+  printf 'command: sleep 60\n' > "$home/config/usage-warner-notify"
+  fake_quota_axi "$fakebin" '{"id":"five_hour","percentUsed":91}'
+  err="$TMP_ROOT/notify-hung/stderr"
+  start=$(date +%s)
+  out=$(FM_CHECK_TIMEOUT=6 PATH="$fakebin:$PATH" FM_HOME="$home" QUOTA_AXI_ARGV_LOG="$fakebin/.argv-log" \
+    "$WARNER" check </dev/null 2>"$err")
+  elapsed=$(( $(date +%s) - start ))
+  [ "$elapsed" -lt 6 ] || fail "a hung notify command must end inside the watcher bound, took ${elapsed}s"
+  assert_contains "$out" "five_hour at 91% (>=80%)" "the crossing is reported even when its notifier hangs"
+  assert_grep "command notifier timed out" "$err" "a hung notifier is named on stderr"
+  pass "fm-usage-warner: a hung command: notifier is bounded by the check budget"
+}
+
+test_arm_on_a_non_macos_platform_with_a_command_runs_it() {
+  local home fakebin unamebin cmd_log out
+  home=$(make_home arm-linux-command)
+  fakebin="$TMP_ROOT/arm-linux-command/fakebin"
+  unamebin="$TMP_ROOT/arm-linux-command/unamebin"
+  cmd_log="$TMP_ROOT/arm-linux-command/command.log"
+  : > "$cmd_log"
+  linux_bin "$unamebin"
+  fake_notify_command "$fakebin" "$cmd_log"
+  fake_quota_axi "$fakebin" '{"id":"seven_day","percentUsed":93}'
+  printf 'seven_day:90\n' > "$home/config/usage-warner"
+  # shellcheck disable=SC2016  # $1 is for the notify command's own sh -c.
+  printf 'command: "%s" "$1"\n' "$fakebin/notify-sink" > "$home/config/usage-warner-notify"
+  if [ "$(uname)" = Darwin ]; then
+    out=$(FM_HOME="$home" "$WARNER" arm 2>&1) || fail "arm with a command: directive must succeed: $out"
+  else
+    out=$(PATH="$unamebin:$PATH" FM_HOME="$home" "$WARNER" arm 2>&1) || fail "arm on a non-macOS platform with a command: directive must succeed: $out"
+  fi
+  assert_contains "$out" "armed: state/usage-warner.check.sh" "arm names the shim it wrote"
+  out=$(PATH="$fakebin:$PATH" QUOTA_AXI_ARGV_LOG="$fakebin/.argv-log" "$home/state/usage-warner.check.sh" </dev/null)
+  assert_contains "$out" "seven_day at 93% (>=90%)" "the armed shim performs a real check"
+  assert_grep "arg=seven_day at 93% (>=90%)" "$cmd_log" "the armed shim's crossing reaches the configured command"
+  FM_HOME="$home" "$WARNER" disarm >/dev/null
+  pass "fm-usage-warner: arm on a non-macOS platform accepts a command: directive and the armed check runs it"
+}
+
+test_arm_on_a_non_macos_platform_refuses_when_nothing_can_speak() {
+  local home fakebin unamebin out rc=0
+  home=$(make_home arm-linux-off)
+  unamebin="$TMP_ROOT/arm-linux-off/unamebin"
+  linux_bin "$unamebin"
+  fakebin=$(fm_test_base_path_sans "$BASE_PATH" uname)
+  printf 'five_hour:80\n' > "$home/config/usage-warner"
+  printf 'command: echo hi\noff\n' > "$home/config/usage-warner-notify"
+  out=$(FM_HOME="$home" PATH="$unamebin:$fakebin" "$WARNER" arm 2>&1) || rc=$?
+  expect_code 1 "$rc" "arm with every channel off must fail"
+  assert_contains "$out" "no notification channel can speak" "arm names why it refused"
+  assert_absent "$home/state/usage-warner.check.sh" "a refused arm must not leave a shim behind"
+  rc=0
+  printf 'auto\n' > "$home/config/usage-warner-notify"
+  out=$(FM_HOME="$home" PATH="$unamebin:$fakebin" "$WARNER" arm 2>&1) || rc=$?
+  expect_code 1 "$rc" "arm with only auto on a non-macOS platform must fail"
+  assert_contains "$out" "set a command: directive" "arm points at the command: directive"
+  pass "fm-usage-warner: arm on a non-macOS platform still refuses when no channel can speak"
 }
 
 test_help_and_usage() {
@@ -588,6 +718,11 @@ test_no_room_for_a_read_is_recorded_as_not_measured
 test_unconfigured_invocation_ignores_unused_environment
 test_arm_refuses_without_a_configured_threshold
 test_arm_refuses_on_a_non_macos_platform
+test_configured_command_receives_the_summary
+test_notify_off_posts_nothing
+test_hung_notify_command_is_bounded
+test_arm_on_a_non_macos_platform_with_a_command_runs_it
+test_arm_on_a_non_macos_platform_refuses_when_nothing_can_speak
 if [ "$(uname)" = Darwin ]; then
   test_arm_writes_and_binds_the_check_and_disarm_removes_it
   test_arm_refuses_a_symlink_at_the_shim_path

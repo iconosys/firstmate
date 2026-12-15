@@ -1,0 +1,21 @@
+# config/usage-warner-notify - notification channels for the local Claude usage
+# warner (bin/fm-usage-warner.sh). Copy this into a local, gitignored
+# config/usage-warner-notify and edit. One channel directive per non-empty,
+# non-comment line, the same grammar as config/wedge-alarm; every listed
+# non-off channel fires, best-effort, once per batched crossing.
+#
+# Directives:
+#   off              position-independent kill switch: post no notification
+#                    (the check line still reaches the watcher)
+#   auto | default   platform default: macOS -> osascript; other platforms have
+#                    no built-in channel (configure a command: line instead)
+#   osascript        macOS Notification Center banner
+#   command:<cmd>    run <cmd> via `sh -c`; the crossing summary is passed as $1
+#                    and on stdin. Bounded by the check's remaining budget.
+#
+# An ABSENT config/usage-warner-notify behaves as `auto`. On a platform without
+# Notification Center, `arm` refuses until a command: line is configured.
+#
+# Example: a macOS banner plus a push to a phone via ntfy.sh.
+osascript
+command: curl -fsS -H "Title: Firstmate: Claude usage" -d "$1" https://ntfy.sh/replace-with-your-topic
